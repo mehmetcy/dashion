@@ -13,6 +13,7 @@
 #include "dtc.h"
 #include "metrics.h"
 #include "obd_task.h"
+#include "splash_logo.h"
 
 namespace col {
 constexpr uint16_t BG = rgb(5, 7, 11);
@@ -34,69 +35,40 @@ constexpr uint16_t SEG_OFF = rgb(30, 36, 46);
 static Nextion* nx;
 
 // ================================================================ splash
+//
+// The N logo sweeps in column by column (left to right), then its red stripe
+// lights up and the red line under it grows from the middle.
+// Logo data: src/splash_logo.h, made from an image by tools/make_logo.py.
 
-static const int LOGO_CX = 200, LOGO_CY = 76, LOGO_R = 46;
-
-static void polar(int cx, int cy, float deg, float r, int& x, int& y) {
-  float a = deg * (float)M_PI / 180.0f;
-  x = cx + (int)lroundf(r * sinf(a));
-  y = cy - (int)lroundf(r * cosf(a));
-}
-
-static void drawNeedle(float deg, uint16_t color) {
-  int x, y;
-  polar(LOGO_CX, LOGO_CY, deg, LOGO_R - 15, x, y);
-  nx->line(LOGO_CX, LOGO_CY, x, y, color);
-  nx->line(LOGO_CX + 1, LOGO_CY, x + 1, y, color);
-  nx->line(LOGO_CX, LOGO_CY + 1, x, y + 1, color);
-}
-
-static void drawHub() {
-  nx->circleFilled(LOGO_CX, LOGO_CY, 7, col::WHITE);
-  nx->circleFilled(LOGO_CX, LOGO_CY, 3, col::BG);
-}
-
-// The logo: a 270 degree gauge, cyan -> amber -> red, with an orange needle
-static void drawLogo(float needleDeg) {
-  const int ticks = 28;
-  for (int i = 0; i < ticks; i++) {
-    float f = i / (float)(ticks - 1);
-    float deg = -135 + f * 270;
-    uint16_t c = f < 0.6f ? col::CYAN : f < 0.82f ? col::AMBER : col::RED;
-    bool major = i % 3 == 0;
-    int x1, y1, x2, y2;
-    polar(LOGO_CX, LOGO_CY, deg, LOGO_R - (major ? 11 : 7), x1, y1);
-    polar(LOGO_CX, LOGO_CY, deg, LOGO_R, x2, y2);
-    nx->line(x1, y1, x2, y2, c);
-    nx->line(x1 + 1, y1, x2 + 1, y2, c);
-    if (major) nx->line(x1, y1 + 1, x2, y2 + 1, c);
+static void drawLogoPass(int ox, int oy, bool stripe) {
+  static const uint16_t COLORS[3] = {rgb(70, 76, 88), col::WHITE, rgb(230, 50, 20)};
+  for (const auto& f : LOGO_FILLS) {
+    bool isStripe = f[3] == 2;
+    if (isStripe != stripe) continue;
+    nx->fill(ox + f[0], oy + f[1], 1, f[2], COLORS[f[3]]);
   }
-  drawNeedle(needleDeg, col::ACCENT);
-  drawHub();
 }
 
 void uiSplash(Nextion& n) {
   nx = &n;
+  uint32_t t0 = millis();
   nx->clear(col::BG);
-  drawLogo(-135);
+
+  const int ox = (400 - LOGO_W) / 2, oy = 24;
+  drawLogoPass(ox, oy, false);  // outline, shadow and body sweep in
+  delay(120);
+  drawLogoPass(ox, oy, true);   // then the red stripe
+
+  for (int w = 4; w <= 70; w += 6) {  // red line grows from the middle
+    nx->fill(200 - w / 2, 184, w, 2, rgb(230, 50, 20));
+    delay(15);
+  }
   nx->text(0, 132, 400, 50, F48, col::WHITE, col::BG, 1, "DASHION");
-  nx->fill(165, 184, 70, 2, col::ACCENT);
   nx->text(0, 190, 400, 20, F16, col::LABEL, col::BG, 1, FW_VERSION);
   nx->text(0, 216, 400, 20, F16, col::DIM, col::BG, 1, "created by: mehmetcy");
-
-  // startup sweep, like a real gauge cluster
-  uint32_t t0 = millis();
-  float prev = -135;
-  for (int step = 0; step <= 60; step++) {
-    float f = step <= 30 ? step / 30.0f : (60 - step) / 30.0f;
-    float deg = -135 + f * 270;
-    drawNeedle(prev, col::BG);
-    drawNeedle(deg, col::ACCENT);
-    drawHub();
-    prev = deg;
-    delay(28);
-  }
-  while (millis() - t0 < 3000) delay(10);
+  nx->sync();
+  Serial.printf("splash drawn in %lu ms\n", (unsigned long)(millis() - t0));
+  while (millis() - t0 < 3200) delay(10);
 }
 
 // ================================================================ tiles
