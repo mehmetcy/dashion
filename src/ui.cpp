@@ -1,7 +1,7 @@
 // Dashion UI (landscape 400x240), runs on core 1.
 //
 //  status bar (20 px): car name | page title | link state
-//  pages: SPORT (boost, oil, intake air, pedal), ENGINE, DRIVE
+//  pages: SPORT (boost, oil, intake air, pedal), ENGINE, DRIVE, DTC (trouble codes)
 //  touch: left third = previous page, elsewhere = next page
 //  BOOT button: short = next page, 1.5 s = reset peaks, 6 s = forget adapter
 
@@ -10,6 +10,7 @@
 #include <math.h>
 
 #include "config.h"
+#include "dtc.h"
 #include "metrics.h"
 #include "obd_task.h"
 
@@ -140,7 +141,9 @@ static const Page PAGES[] = {
     {"SPORT", SPORT, sizeof(SPORT) / sizeof(Tile)},
     {"ENGINE", ENGINE, sizeof(ENGINE) / sizeof(Tile)},
     {"DRIVE", DRIVE, sizeof(DRIVE) / sizeof(Tile)},
+    {"DTC", nullptr, 0},  // drawn by the DTC section below
 };
+static const int DTC_PAGE = 3;
 static const int NPAGES = sizeof(PAGES) / sizeof(Page);
 
 // what is currently on screen, to redraw only changes
@@ -335,6 +338,148 @@ static void updateTile(const Tile& t, TileCache& c, uint32_t now) {
   }
 }
 
+// ================================================================ DTC page
+//
+//  summary:  CHECK ENGINE ON/OFF          3 stored  2 pending
+//                                         1 permanent    1-4/6
+//  list:     P0301  Cylinder 1 misfire
+//                   STORED      Powertrain
+//  More than 4 codes: the list turns to the next 4 every 4 seconds.
+
+static const int DTC_ROWS = 4, DTC_ROW_H = 42;
+static const int DS_X = 3, DS_Y = 22, DS_H = 44, DL_Y = 68, DL_H = 170;
+static bool rowsNeedFrame = false;  // list area showed a message instead of rows
+
+static char dtcSumL[24], dtcSumR1[32], dtcSumR2[32];
+static char dtcRow[DTC_ROWS][64];
+static int dtcOffset = 0;
+static uint32_t dtcNextTurn = 0, dtcNextCheck = 0;
+
+static const char* kindLabel(DtcKind k) {
+  return k == DtcKind::Stored ? "STORED" : k == DtcKind::Pending ? "PENDING" : "PERMANENT";
+}
+static uint16_t kindColor(DtcKind k) {
+  return k == DtcKind::Stored ? col::RED : k == DtcKind::Pending ? col::AMBER : col::COLD;
+}
+
+static void drawDtcFrame() {
+  nx->fill(DS_X, DS_Y + 1, 394, DS_H - 2, col::TILE);
+  nx->rect(2, DS_Y, 396, DS_H, col::EDGE);
+  nx->fill(DS_X, DL_Y + 1, 394, DL_H - 2, col::TILE);
+  nx->rect(2, DL_Y, 396, DL_H, col::EDGE);
+  for (int i = 1; i < DTC_ROWS; i++)
+    nx->fill(10, DL_Y + 1 + i * DTC_ROW_H, 380, 1, col::EDGE);
+  dtcSumL[0] = dtcSumR1[0] = dtcSumR2[0] = '~';
+  for (auto& r : dtcRow) r[0] = '~';
+  dtcOffset = 0;
+  dtcNextTurn = millis() + 4000;
+  dtcNextCheck = 0;
+  rowsNeedFrame = false;
+}
+
+static void dtcSummary(const char* left, uint16_t color, const char* r1, const char* r2) {
+  if (strcmp(left, dtcSumL) != 0) {
+    nx->text(12, DS_Y + 9, 220, 26, F24, color, col::TILE, 0, left);
+    strlcpy(dtcSumL, left, sizeof(dtcSumL));
+  }
+  if (strcmp(r1, dtcSumR1) != 0) {
+    nx->text(236, DS_Y + 4, 154, 18, F16, col::LABEL, col::TILE, 2, r1);
+    strlcpy(dtcSumR1, r1, sizeof(dtcSumR1));
+  }
+  if (strcmp(r2, dtcSumR2) != 0) {
+    nx->text(236, DS_Y + 23, 154, 18, F16, col::LABEL, col::TILE, 2, r2);
+    strlcpy(dtcSumR2, r2, sizeof(dtcSumR2));
+  }
+}
+
+// One list row. key = what is shown, to redraw only on change.
+static void dtcRowDraw(int i, const DtcEntry* e) {
+  char key[64] = "";
+  char code[6] = "";
+  const char* desc = "";
+  const char* area = "";
+  if (e) {
+    dtcToString(e->code, code);
+    desc = dtcDescription(e->code);
+    area = dtcIsManufacturer(e->code) ? "brand specific" : "generic";
+    if (!desc) desc = dtcArea(e->code);
+    snprintf(key, sizeof(key), "%s%d", code, (int)e->kind);
+  }
+  if (strcmp(key, dtcRow[i]) == 0) return;
+  strlcpy(dtcRow[i], key, sizeof(dtcRow[i]));
+
+  int y = DL_Y + 2 + i * DTC_ROW_H;
+  if (!e) {
+    nx->fill(8, y, 384, DTC_ROW_H - 3, col::TILE);
+    return;
+  }
+  nx->text(10, y + 7, 84, 26, F24, kindColor(e->kind), col::TILE, 0, code);
+  nx->text(100, y + 1, 290, 18, F16, col::WHITE, col::TILE, 0, desc);
+  nx->text(100, y + 19, 110, 18, F16, kindColor(e->kind), col::TILE, 0, kindLabel(e->kind));
+  nx->text(210, y + 19, 180, 18, F16, col::DIM, col::TILE, 2, area);
+}
+
+static void dtcMessage(const char* big, uint16_t color) {
+  // whole list area: one centered message
+  char key[64];
+  snprintf(key, sizeof(key), "#%s", big);
+  if (strcmp(key, dtcRow[0]) == 0) return;
+  nx->fill(DS_X, DL_Y + 1, 394, DL_H - 2, col::TILE);
+  nx->text(10, DL_Y + 70, 380, 30, F24, color, col::TILE, 1, big);
+  strlcpy(dtcRow[0], key, sizeof(dtcRow[0]));
+  for (int i = 1; i < DTC_ROWS; i++) dtcRow[i][0] = '~';  // separators are gone: redraw rows
+  rowsNeedFrame = true;
+}
+
+static void updateDtcPage(uint32_t now) {
+  if (now < dtcNextCheck) return;
+  dtcNextCheck = now + 250;
+
+  if (!linkLive()) {
+    dtcSummary("--", col::DIM, "not connected", "");
+    dtcMessage("", col::DIM);
+    return;
+  }
+  DtcReport r = store::dtc();
+  if (!r.valid) {
+    dtcSummary("READING...", col::DIM, "", "");
+    dtcMessage("", col::DIM);
+    return;
+  }
+
+  char r1[32], r2[32];
+  snprintf(r1, sizeof(r1), "%u stored  %u pending", r.stored, r.pending);
+  if (r.count > DTC_ROWS) {
+    if (now >= dtcNextTurn) {
+      dtcNextTurn = now + 4000;
+      dtcOffset += DTC_ROWS;
+    }
+    if (dtcOffset >= r.count) dtcOffset = 0;
+    int last = min<int>(dtcOffset + DTC_ROWS, r.count);
+    snprintf(r2, sizeof(r2), "%u permanent  %d-%d/%u", r.permanent, dtcOffset + 1, last, r.count);
+  } else {
+    dtcOffset = 0;
+    snprintf(r2, sizeof(r2), "%u permanent", r.permanent);
+  }
+  dtcSummary(r.mil ? "CHECK ENGINE ON" : "CHECK ENGINE OFF", r.mil ? col::RED : col::GREEN, r1, r2);
+
+  if (r.count == 0) {
+    dtcMessage("NO TROUBLE CODES", col::GREEN);
+    return;
+  }
+  if (rowsNeedFrame) {  // coming back from a message: restore the row separators
+    nx->fill(DS_X, DL_Y + 1, 394, DL_H - 2, col::TILE);
+    for (int i = 1; i < DTC_ROWS; i++)
+      nx->fill(10, DL_Y + 1 + i * DTC_ROW_H, 380, 1, col::EDGE);
+    for (auto& row : dtcRow) row[0] = '~';
+    rowsNeedFrame = false;
+  }
+  for (int i = 0; i < DTC_ROWS; i++) {
+    int k = dtcOffset + i;
+    dtcRowDraw(i, k < r.count ? &r.list[k] : nullptr);
+  }
+}
+
 // ================================================================ status bar
 
 static char barCar[24] = "~";
@@ -353,14 +498,33 @@ static void drawStatusBar(uint32_t now) {
     strlcpy(barCar, car, sizeof(barCar));
   }
 
+  // trouble code alert: alternates with the page title (not on the DTC page)
+  static DtcReport dtc;
+  static uint32_t dtcRead = 0;
+  if (now - dtcRead >= 500) {
+    dtcRead = now;
+    dtc = store::dtc();
+  }
+  bool alert = page != DTC_PAGE && linkLive() && dtc.valid && (dtc.mil || dtc.stored || dtc.pending);
+
   char title[24];
-  if (toastUntil && now < toastUntil)
+  uint16_t titleColor = col::LABEL;
+  if (toastUntil && now < toastUntil) {
     strlcpy(title, toast, sizeof(title));
-  else
+    titleColor = col::AMBER;
+  } else if (alert && (now / 2000) % 2) {
+    if (dtc.mil || dtc.stored) {
+      snprintf(title, sizeof(title), "CHECK ENGINE (%u)", dtc.stored);
+      titleColor = col::RED;
+    } else {
+      snprintf(title, sizeof(title), "DTC PENDING (%u)", dtc.pending);
+      titleColor = col::AMBER;
+    }
+  } else {
     snprintf(title, sizeof(title), "%s  %d/%d", PAGES[page].title, page + 1, NPAGES);
+  }
   if (strcmp(title, barTitle) != 0) {
-    nx->text(134, 1, 132, 18, F16, toastUntil && now < toastUntil ? col::AMBER : col::LABEL,
-             col::BAR_BG, 1, title);
+    nx->text(134, 1, 132, 18, F16, titleColor, col::BAR_BG, 1, title);
     strlcpy(barTitle, title, sizeof(barTitle));
   }
 
@@ -400,9 +564,11 @@ static void enterPage(int p) {
   uint32_t mask = 0;
   for (int i = 0; i < pg.count; i++)
     if (pg.tiles[i].id != INFO) mask |= 1u << pg.tiles[i].id;
+  if (page == DTC_PAGE) mask = WANT_DTC;
   store::setWanted(mask);  // the OBD task now polls only these
 
   nx->fill(0, 20, 400, 220, col::BG);
+  if (page == DTC_PAGE) drawDtcFrame();
   for (int i = 0; i < pg.count; i++) drawFrame(pg.tiles[i], cache[i]);
   barTitle[0] = '~';
 }
@@ -445,6 +611,10 @@ void uiLoop() {
   handleBoot(now);
 
   drawStatusBar(now);
+  if (page == DTC_PAGE) {
+    updateDtcPage(now);
+    return;
+  }
   const Page& pg = PAGES[page];
   for (int i = 0; i < pg.count; i++) updateTile(pg.tiles[i], cache[i], now);
 }

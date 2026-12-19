@@ -6,6 +6,8 @@
 //  2. Ask the car which PIDs it supports, read the VIN for the car's name.
 //  3. Poll only the metrics on screen, each at its own rate. On CAN cars up to
 //     6 PIDs go in one request, which is several times faster.
+//  4. Read trouble codes (stored, pending, permanent). Read only: nothing is
+//     ever cleared or written (elm327.cpp refuses such requests).
 
 #include "obd_task.h"
 
@@ -13,6 +15,7 @@
 #include <math.h>
 
 #include "config.h"
+#include "dtc.h"
 #include "metrics.h"
 
 static volatile bool forgetRequested = false;
@@ -35,6 +38,19 @@ static void demoTask(void*) {
   publish(LinkState::Scanning);
   vTaskDelay(pdMS_TO_TICKS(1500));  // pretend to search
   publish(LinkState::Demo);
+
+  // sample trouble codes, enough to fill more than one screen
+  DtcReport r;
+  const DtcEntry sample[] = {{0x0301, DtcKind::Stored},  {0x0171, DtcKind::Stored},
+                             {0x1336, DtcKind::Stored},  {0x0420, DtcKind::Pending},
+                             {0xC121, DtcKind::Pending}, {0x0301, DtcKind::Permanent}};
+  for (const DtcEntry& e : sample) r.list[r.count++] = e;
+  r.valid = true;
+  r.mil = true;
+  r.milCount = r.stored = 3;
+  r.pending = 2;
+  r.permanent = 1;
+  store::setDtc(r);
 
   float pedalTarget = 0, pedal = 0, boost = 0, load = 20, oil = 22, coolant = 24, iat = 18;
   float speed = 0, fuel = 64, rpm = 850;
@@ -206,6 +222,72 @@ static void setupPolls() {
   Serial.printf("  multi-PID requests: %s\n", useMulti ? "yes" : "no");
 }
 
+// ---- trouble codes (read only) ----
+
+static uint32_t dtcFullLast = 0, dtcMilLast = 0;
+
+static bool readMil(bool& mil, uint8_t& count) {
+  uint8_t d[4];
+  if (!elm.query01(0x01, d, 4)) return false;
+  mil = d[0] & 0x80;
+  count = d[0] & 0x7F;
+  return true;
+}
+
+static void readAllDtcs() {
+  DtcReport r;
+  readMil(r.mil, r.milCount);
+  struct {
+    uint8_t mode;
+    DtcKind kind;
+    uint8_t* counter;
+  } modes[] = {{0x03, DtcKind::Stored, &r.stored},
+               {0x07, DtcKind::Pending, &r.pending},
+               {0x0A, DtcKind::Permanent, &r.permanent}};
+  for (auto& m : modes) {
+    uint16_t codes[20];
+    int n = elm.readDtcs(m.mode, codes, 20);
+    if (n < 0) {  // e.g. old cars without mode 0A
+      Serial.printf("  DTC mode %02X: %s\n", m.mode, elm.lastError().c_str());
+      continue;
+    }
+    r.valid = true;
+    for (int i = 0; i < n && r.count < 20; i++) {
+      r.list[r.count++] = {codes[i], m.kind};
+      (*m.counter)++;
+    }
+  }
+  store::setDtc(r);
+  Serial.printf("  DTC: lamp %s, %u stored, %u pending, %u permanent:", r.mil ? "ON" : "off",
+                r.stored, r.pending, r.permanent);
+  for (int i = 0; i < r.count; i++) {
+    char s[6];
+    dtcToString(r.list[i].code, s);
+    Serial.printf(" %s", s);
+  }
+  Serial.println();
+}
+
+// Codes change rarely: read them all when connecting and every few seconds
+// while the DTC page is open. Otherwise only the lamp status, every 30 s
+// (one short request), plus a full read every 5 minutes or when it changes.
+static void checkDtcs(uint32_t now, bool pageOpen) {
+  if (dtcFullLast == 0 || now - dtcFullLast >= (pageOpen ? 10000u : 300000u)) {
+    dtcFullLast = dtcMilLast = now;
+    readAllDtcs();
+    return;
+  }
+  if (now - dtcMilLast < 30000) return;
+  dtcMilLast = now;
+  bool mil;
+  uint8_t count;
+  DtcReport last = store::dtc();
+  if (readMil(mil, count) && (mil != last.mil || count != last.milCount)) {
+    dtcFullLast = now;
+    readAllDtcs();
+  }
+}
+
 static void handleMiss(Poll& p) {
   // NO DATA a few times in a row: the car doesn't really have it
   if (elm.lastError() == "NODATA") {
@@ -229,6 +311,8 @@ static bool pollOnce() {
     uint8_t d;
     if (elm.query01(PID_BARO, &d, 1) && d > 50) baroKpa = d;
   }
+
+  checkDtcs(now, want & WANT_DTC);
 
   Poll* due[NPOLLS];
   int n = 0;
@@ -455,6 +539,8 @@ static void obdTask(void*) {
 
     readCarName();
     setupPolls();
+    store::clearDtc();
+    dtcFullLast = 0;  // read the codes right away
     linkFails = 0;
     rateT = millis();
     publish(LinkState::Live);

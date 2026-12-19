@@ -3,6 +3,10 @@
 
 // ELM327 over any Stream (BluetoothSerial in the car).
 // Every command waits for the '>' prompt, so replies never mix.
+//
+// READ ONLY: besides AT commands (adapter settings), only the OBD-II read
+// services 01, 02, 03, 07, 09 and 0A can be sent. Anything else (clearing
+// codes, tests, writes) is refused here, before it reaches the car.
 class Elm327 {
  public:
   explicit Elm327(Stream& io) : io_(io) {}
@@ -28,6 +32,10 @@ class Elm327 {
   String readVin();
   // Supply voltage measured by the adapter (ATRV), NAN on failure
   float readVoltage();
+
+  // Trouble codes: mode 03 = stored, 07 = pending, 0A = permanent.
+  // Fills codes[] with raw 2-byte codes (see dtc.h). Returns how many, -1 on failure.
+  int readDtcs(uint8_t mode, uint16_t* codes, int max, uint32_t timeoutMs = 2500);
 
   bool isCan() const { return isCan_; }
   const String& lastError() const { return lastError_; }

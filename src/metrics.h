@@ -52,6 +52,24 @@ struct Status {
   bool oilIsCoolant = false;
 };
 
+// Trouble codes, read only (see elm327.h)
+enum class DtcKind : uint8_t { Stored, Pending, Permanent };
+struct DtcEntry {
+  uint16_t code;  // raw 2 bytes, see dtc.h
+  DtcKind kind;
+};
+struct DtcReport {
+  bool valid = false;    // read at least once since connecting
+  bool mil = false;      // check engine lamp on
+  uint8_t milCount = 0;  // codes behind the lamp, as the ECU reports
+  uint8_t stored = 0, pending = 0, permanent = 0;
+  uint8_t count = 0;
+  DtcEntry list[20];
+};
+
+// Wanted-mask bit for the DTC page (metric bits are 0..M_COUNT-1)
+static const uint32_t WANT_DTC = 1u << 31;
+
 namespace store {
 void set(MetricId id, float v);
 void setSupported(MetricId id, bool supported);
@@ -64,6 +82,10 @@ void resetPeaks();
 
 void setStatus(const Status& s);
 Status status();
+
+void setDtc(const DtcReport& r);
+DtcReport dtc();
+void clearDtc();  // forget the last report (new connection); does NOT touch the car
 
 // The UI says which metrics are on screen; the OBD task polls only those.
 void setWanted(uint32_t mask);

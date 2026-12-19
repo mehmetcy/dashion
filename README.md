@@ -1,7 +1,11 @@
 # Dashion v0.2
 
-Sport gauges for the car: an ESP32 reads live data (boost, oil temperature, RPM and more) from
-an ELM327 Bluetooth adapter and shows it on a Nextion NX4024T032 display.
+Sport gauges for the car: an ESP32 reads live data (boost, oil temperature, RPM and more) and
+trouble codes (DTC) from an ELM327 Bluetooth adapter and shows them on a Nextion NX4024T032
+display. Works with any OBD-II car.
+
+**Read only:** Dashion only reads from the car. It never clears codes or writes anything;
+such requests are blocked in the firmware.
 
 ## Wiring
 
@@ -31,7 +35,10 @@ The ELM327 must be **Bluetooth Classic**. BLE-only adapters don't work.
 
 ## Use
 
-- Tap the right side of the screen for the next page, the left side for the previous one.
+- Pages: SPORT, ENGINE, DRIVE, DTC. Tap the right side of the screen for the next page, the
+  left side for the previous one.
+- DTC page: check engine lamp status and stored, pending and permanent codes with a short
+  description. When there are codes, the status bar shows a CHECK ENGINE warning on every page.
 - BOOT button: short press = next page, hold 1.5 s = reset MAX/MIN, hold 6 s = forget the
   adapter and search again.
 - Logs: `python tools/serial_log.py --seconds 60`

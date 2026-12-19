@@ -112,6 +112,23 @@ Status status() {
   return s;
 }
 
+static DtcReport dtcReport;
+
+void setDtc(const DtcReport& r) {
+  portENTER_CRITICAL(&mux);
+  dtcReport = r;
+  portEXIT_CRITICAL(&mux);
+}
+
+DtcReport dtc() {
+  portENTER_CRITICAL(&mux);
+  DtcReport r = dtcReport;
+  portEXIT_CRITICAL(&mux);
+  return r;
+}
+
+void clearDtc() { setDtc(DtcReport{}); }
+
 void setWanted(uint32_t mask) { wantedMask = mask; }
 uint32_t wanted() { return wantedMask; }
 

@@ -18,7 +18,22 @@ static bool hexByte(const String& s, int i, uint8_t& out) {
 
 static const unsigned MAX_REPLY = 512;  // longest real reply (VIN) is ~100 chars
 
+// The only requests this firmware may send to the car (see elm327.h)
+static bool isReadOnly(const char* cmd) {
+  if (toupper(cmd[0]) == 'A' && toupper(cmd[1]) == 'T') return true;  // adapter settings
+  static const char* const READ_SERVICES[] = {"01", "02", "03", "07", "09", "0A"};
+  for (const char* s : READ_SERVICES)
+    if (toupper(cmd[0]) == s[0] && toupper(cmd[1]) == s[1]) return true;
+  return false;
+}
+
 bool Elm327::transact(const char* cmd, String& reply, uint32_t timeoutMs) {
+  reply = "";
+  if (!isReadOnly(cmd)) {
+    lastError_ = "blocked (read only)";
+    Serial.printf("  BLOCKED %s: not a read request\n", cmd);
+    return false;
+  }
   while (io_.available()) io_.read();  // drop anything left over
   io_.print(cmd);
   io_.print('\r');
@@ -215,4 +230,63 @@ float Elm327::readVoltage() {
   r.replace("\n", "");
   float v = r.toFloat();
   return v > 5 && v < 20 ? v : NAN;
+}
+
+int Elm327::readDtcs(uint8_t mode, uint16_t* codes, int max, uint32_t timeoutMs) {
+  char cmd[4];
+  snprintf(cmd, sizeof(cmd), "%02X", mode);
+  String raw;
+  lastError_ = "";
+  if (!transact(cmd, raw, timeoutMs)) return -1;
+  raw.replace("SEARCHING...", "");
+  if (raw.indexOf("NODATA") >= 0) return 0;  // some cars answer this when there are no codes
+
+  char hdr[3];
+  snprintf(hdr, sizeof(hdr), "%02X", mode + 0x40);
+  int n = 0;
+  auto add = [&](uint8_t a, uint8_t b) {
+    uint16_t c = (a << 8) | b;
+    if (c == 0) return;  // padding
+    for (int k = 0; k < n; k++)
+      if (codes[k] == c) return;  // two ECUs reporting the same code
+    if (n < max) codes[n++] = c;
+  };
+  bool any = false;
+
+  if (isCan_) {
+    // one message per ECU: 43 <count> <code> <code> ...
+    String r = joinFrames(raw);
+    int i = 0;
+    while ((i = r.indexOf(hdr, i)) >= 0) {
+      uint8_t count;
+      if (!hexByte(r, i + 2, count)) break;
+      any = true;
+      int p = i + 4;
+      for (int k = 0; k < count; k++, p += 4) {
+        uint8_t a, b;
+        if (!hexByte(r, p, a) || !hexByte(r, p + 2, b)) break;
+        add(a, b);
+      }
+      i = p;
+    }
+    if (!any) lastError_ = r.length() ? r : String("empty reply");
+  } else {
+    // one line per message: 43 <code> <code> <code>  (0000 = padding)
+    int start = 0;
+    while (start < (int)raw.length()) {
+      int end = raw.indexOf('\n', start);
+      if (end < 0) end = raw.length();
+      String line = raw.substring(start, end);
+      start = end + 1;
+      if (!line.startsWith(hdr)) continue;
+      any = true;
+      for (int p = 2; p + 3 < (int)line.length(); p += 4) {
+        uint8_t a, b;
+        if (!hexByte(line, p, a) || !hexByte(line, p + 2, b)) break;
+        add(a, b);
+      }
+    }
+    if (!any) lastError_ = raw.length() ? raw : String("empty reply");
+  }
+  return any ? n : -1;
 }
