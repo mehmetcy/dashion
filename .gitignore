@@ -15,3 +15,6 @@ secrets.h
 nextion/dashion.HMI
 nextion/dashion.tft
 nextion/assets/
+
+# Serial logs
+logs/
