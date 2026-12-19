@@ -1,0 +1,17 @@
+# PlatformIO build output and editor state
+.pio/
+.vscode/
+*.bak
+
+# Python
+__pycache__/
+*.pyc
+
+# Local secrets, never commit
+secrets.h
+*.env
+
+# Old v1 design files (not used by v2)
+nextion/dashion.HMI
+nextion/dashion.tft
+nextion/assets/
