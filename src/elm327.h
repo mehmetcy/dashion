@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-// ELM327 over any Stream (BluetoothSerial in the car).
+// ELM327 over any Stream (BluetoothSerial or BleSerial in the car).
 // Every command waits for the '>' prompt, so replies never mix.
 //
 // READ ONLY: besides AT commands (adapter settings), only the OBD-II read
@@ -9,10 +9,13 @@
 // codes, tests, writes) is refused here, before it reaches the car.
 class Elm327 {
  public:
-  explicit Elm327(Stream& io) : io_(io) {}
+  explicit Elm327(Stream& io) : io_(&io) {}
+
+  // Switch to another link (Bluetooth Classic or BLE)
+  void setStream(Stream& io) { io_ = &io; }
 
   // Reset and configure the adapter. True if an ELM327 answered.
-  bool reset();
+  bool reset(int attempts = 2);
   // Wake up the car's ECU (protocol search, can take seconds). True if the car answered.
   bool connectCar();
 
@@ -42,7 +45,7 @@ class Elm327 {
   const String& version() const { return version_; }
 
  private:
-  Stream& io_;
+  Stream* io_;
   String lastError_;
   String version_;
   bool isCan_ = false;

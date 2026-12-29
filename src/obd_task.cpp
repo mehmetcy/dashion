@@ -1,5 +1,6 @@
 // OBD task: runs on core 0, next to the Bluetooth stack.
 //
+//  0. Adapters can be Bluetooth Classic (bt) or BLE (ble), found by the same search.
 //  1. Plug and play: connect to the remembered adapter; if there is none (or it
 //     is gone) scan, try every device that looks like an OBD adapter, and
 //     remember the first one that answers like an ELM327.
@@ -113,10 +114,14 @@ void obdTaskStart() { xTaskCreatePinnedToCore(demoTask, "demo", 4096, nullptr, 2
 #include <BluetoothSerial.h>
 #include <Preferences.h>
 
+#include "ble_serial.h"
 #include "elm327.h"
 #include "vin.h"
 
 static BluetoothSerial bt;
+static BleSerial ble;
+static bool bleOk = false;   // BLE started
+static bool viaBle = false;  // which of the two carries the current link
 static Elm327 elm(bt);
 static Preferences prefs;
 
@@ -382,86 +387,182 @@ static bool pollOnce() {
 
 // ---- connection ----
 
-static bool looksLikeObd(const String& name) {
+struct Adapter {
+  uint8_t mac[6];
+  char name[24];
+  uint8_t link;  // 0 = Bluetooth Classic, 1 + address type = BLE
+  int rssi;
+  bool preferred;
+  bool isBle() const { return link != 0; }
+};
+
+static bool linkUp() { return viaBle ? ble.connected() : bt.connected(); }
+static void linkClose() {
+  if (viaBle)
+    ble.disconnect();
+  else
+    bt.disconnect();
+}
+
+static bool looksLikeObd(const String& name, bool isBle) {
+  if (strlen(ELM_BT_NAME) > 0 && name == ELM_BT_NAME) return true;
   String n = name;
   n.toUpperCase();
   const char* keys[] = {"OBD", "ELM", "V-LINK", "VLINK", "VEEPEAK", "KONNWEI", "VGATE", "ICAR",
-                        "CARISTA", "SCAN", "327", "CAN"};
+                        "CARISTA", "327"};
   for (const char* k : keys)
     if (n.indexOf(k) >= 0) return true;
-  return strlen(ELM_BT_NAME) > 0 && name == ELM_BT_NAME;
+  // Too common among BLE devices (printers, scanners...)
+  return !isBle && (n.indexOf("SCAN") >= 0 || n.indexOf("CAN") >= 0);
+}
+
+// Finds the serial port of a connected BLE adapter: the one where an ELM327 answers
+static bool openBleElm() {
+  int n = ble.channels();
+  Serial.printf("  BLE connected, %d possible serial channel(s)\n", n);
+  for (int round = 0; round < 2; round++)
+    for (int i = 0; i < n && ble.connected(); i++)
+      if (ble.useChannel(i) && elm.reset(1)) return true;
+  return false;
 }
 
 // Bluetooth connect + ELM327 reset. Leaves the link open on success.
-static bool openAdapter(uint8_t* mac, const char* name, LinkState shown) {
-  strlcpy(status.adapter, name, sizeof(status.adapter));
+static bool openAdapter(const Adapter& a, LinkState shown) {
+  strlcpy(status.adapter, a.name, sizeof(status.adapter));
   publish(shown);
-  Serial.printf("Trying %s (%02X:%02X:%02X:%02X:%02X:%02X)\n", name, mac[0], mac[1], mac[2],
-                mac[3], mac[4], mac[5]);
-  if (!bt.connect(mac)) {
+  Serial.printf("Trying %s (%02X:%02X:%02X:%02X:%02X:%02X, %s)\n", a.name, a.mac[0], a.mac[1],
+                a.mac[2], a.mac[3], a.mac[4], a.mac[5], a.isBle() ? "BLE" : "Classic");
+  viaBle = a.isBle();
+  bool up;
+  if (viaBle) {
+    elm.setStream(ble);
+    up = ble.connect(a.mac, a.link - 1);
+  } else {
+    elm.setStream(bt);
+    uint8_t mac[6];  // connect() wants a non-const address
+    memcpy(mac, a.mac, 6);
+    up = bt.connect(mac);
+  }
+  if (!up) {
     Serial.println("  Bluetooth connect failed");
     return false;
   }
-  if (!elm.reset()) {
+  if (!(viaBle ? openBleElm() : elm.reset())) {
     Serial.println("  not an ELM327");
-    bt.disconnect();
+    linkClose();
     return false;
   }
   Serial.printf("  %s answered\n", elm.version().c_str());
   return true;
 }
 
-static bool loadSaved(uint8_t* mac, char* name, size_t len) {
-  if (prefs.getBytes("mac", mac, 6) != 6) return false;
-  String n = prefs.getString("name", "OBD adapter");
-  strlcpy(name, n.c_str(), len);
+static bool loadSaved(Adapter& a) {
+  if (!prefs.isKey("mac") || prefs.getBytes("mac", a.mac, 6) != 6) return false;
+  strlcpy(a.name, prefs.getString("name", "OBD adapter").c_str(), sizeof(a.name));
+  a.link = prefs.getUChar("link", 0);  // missing: saved by a version without BLE
   return true;
 }
 
-static void save(const uint8_t* mac, const char* name) {
-  prefs.putBytes("mac", mac, 6);
-  prefs.putString("name", name);
+static void save(const Adapter& a) {
+  prefs.putBytes("mac", a.mac, 6);
+  prefs.putString("name", a.name);
+  prefs.putUChar("link", a.link);
 }
 
-static bool scanAndOpen() {
-  publish(LinkState::Scanning);
-  Serial.println("Scanning for OBD adapters (8 s)...");
+// Failed attempts to reach the saved adapter; at SAVED_GIVE_UP scan again
+static const int SAVED_GIVE_UP = 4;
+static int savedFails = 0;
+
+static bool openSaved(const Adapter& a) {
+  if (a.isBle()) {
+    // Look first: connecting to a BLE device that isn't there takes much longer
+    strlcpy(status.adapter, a.name, sizeof(status.adapter));
+    publish(LinkState::Connecting);
+    BleDevice d[16];
+    int n = bleOk ? ble.scan(4000, d, 16, a.mac) : 0;
+    bool seen = false;
+    for (int i = 0; i < n; i++) seen |= !memcmp(d[i].mac, a.mac, 6);
+    if (!seen) {
+      Serial.printf("Saved adapter %s not in range\n", a.name);
+      savedFails = SAVED_GIVE_UP;  // the full scan would find it too
+      return false;
+    }
+  }
+  bool open = openAdapter(a, LinkState::Connecting);
+  // An adapter that is there but refuses may still hold the previous link (the
+  // ESP32 restarted): give BLE a few more tries, it lets go after some seconds
+  savedFails = open ? 0 : savedFails + (a.isBle() ? 1 : 2);
+  return open;
+}
+
+static const int MAX_CANDS = 8;
+
+static int findClassic(Adapter* out, int max) {
+  Serial.println("Scanning for OBD adapters: Classic (8 s)...");
   BTScanResults* found = bt.discover(8000);
   int count = found ? found->getCount() : 0;
-
-  // candidates: configured name first, then by signal strength
-  struct Cand {
-    uint8_t mac[6];
-    char name[24];
-    int rssi;
-    bool preferred;
-  } cands[8];
   int nc = 0;
-  for (int i = 0; i < count && nc < 8; i++) {
+  for (int i = 0; i < count && nc < max; i++) {
     BTAdvertisedDevice* d = found->getDevice(i);
     String name = d->haveName() ? d->getName().c_str() : "";
     Serial.printf("  %-22s %s rssi %d\n", name.c_str(), d->getAddress().toString().c_str(),
                   d->getRSSI());
-    if (!looksLikeObd(name)) continue;
-    Cand& c = cands[nc++];
+    if (!looksLikeObd(name, false)) continue;
+    Adapter& c = out[nc++];
     memcpy(c.mac, *d->getAddress().getNative(), 6);
     strlcpy(c.name, name.c_str(), sizeof(c.name));
+    c.link = 0;
     c.rssi = d->getRSSI();
-    c.preferred = strlen(ELM_BT_NAME) > 0 && name == ELM_BT_NAME;
   }
+  return nc;
+}
+
+static int findBle(Adapter* out, int max) {
+  if (!bleOk || max <= 0) return 0;
+  Serial.println("Scanning for OBD adapters: BLE (4 s)...");
+  BleDevice d[16];
+  int count = ble.scan(4000, d, 16);
+  int nc = 0;
+  for (int i = 0; i < count; i++) {
+    bool match = d[i].obdService || looksLikeObd(d[i].name, true);
+    Serial.printf("  %-22s %02x:%02x:%02x:%02x:%02x:%02x rssi %d%s\n", d[i].name, d[i].mac[0],
+                  d[i].mac[1], d[i].mac[2], d[i].mac[3], d[i].mac[4], d[i].mac[5], d[i].rssi,
+                  match ? "  <- OBD?" : "");
+    if (!match || nc >= max) continue;
+    Adapter& c = out[nc++];
+    memcpy(c.mac, d[i].mac, 6);
+    strlcpy(c.name, d[i].name[0] ? d[i].name : "BLE adapter", sizeof(c.name));
+    c.link = 1 + d[i].addrType;
+    c.rssi = d[i].rssi;
+  }
+  return nc;
+}
+
+static bool scanAndOpen() {
+  publish(LinkState::Scanning);
+  Adapter cands[MAX_CANDS];
+  int nc = findClassic(cands, MAX_CANDS / 2);
+  nc += findBle(cands + nc, MAX_CANDS - nc);
+  for (int i = 0; i < nc; i++)
+    cands[i].preferred = strlen(ELM_BT_NAME) > 0 && !strcmp(cands[i].name, ELM_BT_NAME);
+
+  // configured name first, then Classic before BLE (adapters with both are
+  // faster on Classic), then by signal strength
+  auto better = [](const Adapter& a, const Adapter& b) {
+    if (a.preferred != b.preferred) return a.preferred;
+    if (a.isBle() != b.isBle()) return !a.isBle();
+    return a.rssi > b.rssi;
+  };
   for (int i = 1; i < nc; i++)  // sort
-    for (int j = i; j > 0; j--) {
-      bool swap = (cands[j].preferred && !cands[j - 1].preferred) ||
-                  (cands[j].preferred == cands[j - 1].preferred && cands[j].rssi > cands[j - 1].rssi);
-      if (!swap) break;
-      Cand t = cands[j];
+    for (int j = i; j > 0 && better(cands[j], cands[j - 1]); j--) {
+      Adapter t = cands[j];
       cands[j] = cands[j - 1];
       cands[j - 1] = t;
     }
 
   for (int i = 0; i < nc; i++) {
-    if (openAdapter(cands[i].mac, cands[i].name, LinkState::Testing)) {
-      save(cands[i].mac, cands[i].name);
+    if (openAdapter(cands[i], LinkState::Testing)) {
+      save(cands[i]);
       Serial.printf("Saved %s as this car's adapter\n", cands[i].name);
       return true;
     }
@@ -494,23 +595,23 @@ static void obdTask(void*) {
     vTaskDelete(nullptr);
   }
   bt.setPin(ELM_BT_PIN);
+  bleOk = ble.begin();
+  if (!bleOk) Serial.println("WARNING: BLE could not start, Bluetooth Classic only");
 
-  int savedFails = 0;
   for (;;) {
     if (forgetRequested) {
       forgetRequested = false;
       prefs.remove("mac");
       prefs.remove("name");
+      prefs.remove("link");
       Serial.println("Adapter forgotten");
     }
 
-    // 1. adapter: remembered one first, scan if it fails twice in a row
-    uint8_t mac[6];
-    char name[24];
+    // 1. adapter: remembered one first, scan if it keeps failing
+    Adapter saved;
     bool open = false;
-    if (loadSaved(mac, name, sizeof(name)) && savedFails < 2) {
-      open = openAdapter(mac, name, LinkState::Connecting);
-      savedFails = open ? 0 : savedFails + 1;
+    if (loadSaved(saved) && savedFails < SAVED_GIVE_UP) {
+      open = openSaved(saved);
     } else {
       open = scanAndOpen();
       savedFails = 0;
@@ -523,7 +624,7 @@ static void obdTask(void*) {
 
     // 2. car: keep trying while the adapter stays connected (ignition may be off)
     bool car = false;
-    while (bt.connected() && !forgetRequested) {
+    while (linkUp() && !forgetRequested) {
       if (elm.connectCar()) {
         car = true;
         break;
@@ -533,7 +634,7 @@ static void obdTask(void*) {
       vTaskDelay(pdMS_TO_TICKS(3000));
     }
     if (!car) {
-      bt.disconnect();
+      linkClose();
       continue;
     }
 
@@ -547,10 +648,10 @@ static void obdTask(void*) {
     Serial.println("Live");
 
     // 3. poll until the link breaks
-    while (bt.connected() && !forgetRequested && pollOnce()) {
+    while (linkUp() && !forgetRequested && pollOnce()) {
     }
     Serial.println("Link lost");
-    bt.disconnect();
+    linkClose();
     status.rate = 0;
     publish(LinkState::Connecting);
     vTaskDelay(pdMS_TO_TICKS(500));

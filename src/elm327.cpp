@@ -34,18 +34,18 @@ bool Elm327::transact(const char* cmd, String& reply, uint32_t timeoutMs) {
     Serial.printf("  BLOCKED %s: not a read request\n", cmd);
     return false;
   }
-  while (io_.available()) io_.read();  // drop anything left over
-  io_.print(cmd);
-  io_.print('\r');
+  while (io_->available()) io_->read();  // drop anything left over
+  io_->print(cmd);
+  io_->print('\r');
 
   reply = "";
   uint32_t t0 = millis();
   while (millis() - t0 < timeoutMs) {
-    if (!io_.available()) {
+    if (!io_->available()) {
       delay(1);
       continue;
     }
-    char c = io_.read();
+    char c = io_->read();
     if (c == '>') return true;  // prompt: reply complete
     if (c == '\r' || c == '\n') {
       if (reply.length() && reply[reply.length() - 1] != '\n') reply += '\n';
@@ -91,8 +91,8 @@ String Elm327::at(const char* cmd, uint32_t timeoutMs) {
   return reply;
 }
 
-bool Elm327::reset() {
-  for (int attempt = 0; attempt < 2; attempt++) {
+bool Elm327::reset(int attempts) {
+  for (int attempt = 0; attempt < attempts; attempt++) {
     version_ = at("ATZ", 3000);  // reset; replies "ELM327 v1.5"
     if (version_.indexOf("ELM") >= 0) break;
     delay(300);

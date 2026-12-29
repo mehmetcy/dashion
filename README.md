@@ -16,7 +16,7 @@ such requests are blocked in the firmware.
 | TX | GPIO16 |
 | RX | GPIO17 |
 
-The ELM327 must be **Bluetooth Classic**. BLE-only adapters don't work.
+The ELM327 can be **Bluetooth Classic** or **BLE** (Bluetooth 4.0). WiFi adapters don't work.
 
 ## Setup
 
